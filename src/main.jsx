@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Routes, Route, Link, useParams } from 'react-router-dom';
 import * as pdfjs from 'pdfjs-dist';
 import worker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { createWorker as createOcrWorker } from 'tesseract.js';
 import { supabase } from './supabase';
 import './style.css';
 
@@ -10,11 +11,25 @@ pdfjs.GlobalWorkerOptions.workerSrc = worker;
 const LETTERS = ['A', 'B', 'C', 'D'];
 const fmt = (n) => `${Math.floor(Math.max(0, n || 0) / 60)}:${String(Math.max(0, n || 0) % 60).padStart(2, '0')}`;
 
+// Some Kannada PDFs use embedded fonts whose character maps are broken.
+// PDF.js then returns a mixture of Kannada, Latin fragments and missing-glyph
+// symbols. In that case OCR the rendered page instead of trusting that text.
+function hasBrokenKannadaMapping(text) {
+  const hasKannada = /[\u0C80-\u0CFF]/.test(text);
+  const hasBadGlyphs = /[\uFFFD\u25A1\u25AF\uE000-\uF8FF]/.test(text);
+  const hasMixedFragments = hasKannada && /(?:&[A-Za-z]{1,4}\b|[A-Za-z]{2,}[\u0C80-\u0CFF]|[\u0C80-\u0CFF][A-Za-z]{2,})/.test(text);
+  return hasBadGlyphs || hasMixedFragments;
+}
+
 async function pdfText(file) {
   const doc = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
   const pages = [];
+  let brokenKannada = false;
+
   for (let n = 1; n <= doc.numPages; n++) {
-    const page = await doc.getPage(n), content = await page.getTextContent(), rows = [];
+    const page = await doc.getPage(n);
+    const content = await page.getTextContent();
+    const rows = [];
     for (const item of content.items) {
       if (!item.str?.trim()) continue;
       const y = Math.round(item.transform[5]);
@@ -22,10 +37,38 @@ async function pdfText(file) {
       if (!row) rows.push(row = { y, s: '' });
       row.s += (row.s ? ' ' : '') + item.str.trim();
     }
-    pages.push(rows.sort((a,b) => b.y-a.y).map(x => x.s).join('\n'));
+    const pageText = rows.sort((a,b) => b.y-a.y).map(x => x.s).join('\n');
+    if (hasBrokenKannadaMapping(pageText)) brokenKannada = true;
+    pages.push(pageText);
+  }
+
+  // OCR is used only when the extracted text shows signs of a broken Kannada
+  // font map. English text extraction remains unchanged for normal PDFs.
+  if (brokenKannada) {
+    const ocr = await createOcrWorker('kan+eng');
+    try {
+      const ocrPages = [];
+      for (let n = 1; n <= doc.numPages; n++) {
+        const page = await doc.getPage(n);
+        const viewport = page.getViewport({ scale: 2.5 });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.ceil(viewport.width);
+        canvas.height = Math.ceil(viewport.height);
+        const context = canvas.getContext('2d', { willReadFrequently: true });
+        await page.render({ canvasContext: context, viewport }).promise;
+        const result = await ocr.recognize(canvas);
+        ocrPages.push(result.data.text || '');
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      return ocrPages.join('\n');
+    } finally {
+      await ocr.terminate();
+    }
   }
   return pages.join('\n');
 }
+
 function parseQuestions(text) {
   const lines = text.replace(/\r/g,'').split('\n').map(x=>x.trim()).filter(Boolean), starts=[];
   lines.forEach((line,i) => { const m=line.match(/^(?:Q\s*)?(\d{1,3})\s*[.)]\s*(.*)$/i); if(m && +m[1]>=1 && +m[1]<=200) starts.push({n:+m[1],i,first:m[2]}); });
@@ -40,22 +83,15 @@ function parseQuestions(text) {
 }
 
 // Supports numbered keys and the standard two-column answer-key table.
-// In the table layout, each answer row starts with A./B./C./D.; the answer
-// letter is assigned sequentially to Q1, Q2, Q3... in the order found.
 function parseKey(text) {
   const key = {};
   const lines = text.replace(/\r/g, '').split('\n');
-
-  // Prefer explicit question numbering when available.
   for (const line of lines) {
     const m = line.match(/\bQ\s*(\d{1,3})\s*[.:\-]?\s*(?:Correct\s+answer\s*:\s*)?([A-D])\b/i)
       || line.match(/^\s*(\d{1,3})\s*[.)\-:]\s*([A-D])\b/i);
     if (m) key[String(+m[1])] = LETTERS.indexOf(m[2].toUpperCase());
   }
   if (Object.keys(key).length) return key;
-
-  // Standard table: answer choice begins a row, e.g. "B. Correct option text".
-  // Wrapped explanation text is ignored because it does not start with A./B./C./D.
   const ordered = [];
   for (const line of lines) {
     const m = line.match(/^\s*([A-D])\s*[.)]\s+\S/i);
@@ -90,13 +126,13 @@ function Admin(){
   async function signIn(e){e.preventDefault();setBusy(true);const {data,error}=await supabase.auth.signInWithPassword({email,password});setBusy(false);if(error){setStatus('Sign-in failed: '+error.message);return;}setSession(data.session);setStatus('Signed in.');}
   async function readPdfs(){
     if(!paper||!keyFile){setStatus('Select both PDF files.');return;}
-    setBusy(true);setStatus('Reading PDFs…');
+    setBusy(true);setStatus('Reading PDFs… If Kannada font mapping is broken, Kannada OCR will run automatically. This may take a little longer.');
     try{
       const [pt,kt]=await Promise.all([pdfText(paper),pdfText(keyFile)]);
-      if(pt.trim().length<100)throw Error('Question paper appears scanned or has no selectable text. OCR is required.');
-      if(kt.trim().length<10)throw Error('Answer key appears scanned or has no selectable text.');
+      if(pt.trim().length<100)throw Error('Question paper text is too short. If it is scanned, OCR may not have been able to read it clearly.');
+      if(kt.trim().length<10)throw Error('Answer key text is too short. Please check that the answer key PDF is readable.');
       const q=parseQuestions(pt),k=parseKey(kt),problems=validate(q,k);
-      setQs(q);setKey(k);setIssues(problems);setStatus(`Read ${q.length} question blocks and ${Object.keys(k).length} answer entries. Review the flagged items.`);
+      setQs(q);setKey(k);setIssues(problems);setStatus(`Read ${q.length} question blocks and ${Object.keys(k).length} answer entries. Review the flagged items carefully.`);
     }catch(e){setStatus('Import error: '+e.message);}finally{setBusy(false);}
   }
   async function publish(){
@@ -121,7 +157,7 @@ function Admin(){
       <label>Negative marks per wrong answer<input type="number" min="0" step="0.25" value={negative} onChange={e=>setNegative(e.target.value)}/></label>
       <label>Question paper PDF<input type="file" accept="application/pdf" onChange={e=>setPaper(e.target.files?.[0]||null)}/>{paper?.name}</label>
       <label>Answer key PDF<input type="file" accept="application/pdf" onChange={e=>setKeyFile(e.target.files?.[0]||null)}/>{keyFile?.name}</label>
-      <button className="btn" onClick={readPdfs} disabled={busy}>Read both PDFs and validate</button>
+      <button className="btn" onClick={readPdfs} disabled={busy}>{busy?'Processing PDFs…':'Read both PDFs and validate'}</button>
     </section>
     {qs.length>0&&<><section className="panel"><h2>Import summary</h2><div className="stats"><b>{qs.length}<small>Question blocks</small></b><b>{Object.keys(key).length}<small>Answer entries</small></b><b>{issues.length}<small>Issues to review</small></b></div></section>
       <section className="panel"><h2>Validation report</h2>{issues.length?issues.map((x,i)=><p className="issue" key={i}>⚠ {x}</p>):<p className="good">Automated checks passed. Verify every question against the original PDFs before publishing.</p>}</section>
@@ -151,11 +187,7 @@ function Candidate(){
     if(error){setStatus('Submission failed: '+error.message+'. Keep this page open and retry.');return;}
     setResult(data);sessionStorage.removeItem(storageKey);setStatus('Examination submitted.');
   },[attempt,result,busy,storageKey]);
-  useEffect(()=>{
-    if(!attempt||result)return;
-    const timer=setInterval(()=>setLeft(s=>Math.max(0,s-1)),1000);
-    return()=>clearInterval(timer);
-  },[attempt,result]);
+  useEffect(()=>{if(!attempt||result)return;const timer=setInterval(()=>setLeft(s=>Math.max(0,s-1)),1000);return()=>clearInterval(timer);},[attempt,result]);
   useEffect(()=>{if(attempt&&!result&&left===0)submit();},[attempt,result,left,submit]);
   async function choose(option){
     if(busy||result)return;

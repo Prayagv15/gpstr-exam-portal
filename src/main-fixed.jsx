@@ -1,0 +1,161 @@
+import React, { useEffect, useState, useCallback } from 'react';
+import { createRoot } from 'react-dom/client';
+import { BrowserRouter, Routes, Route, Link, useParams } from 'react-router-dom';
+import * as pdfjs from 'pdfjs-dist';
+import worker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { supabase } from './supabase';
+import './style.css';
+
+pdfjs.GlobalWorkerOptions.workerSrc = worker;
+const LETTERS = ['A', 'B', 'C', 'D'];
+const fmt = (n) => `${Math.floor(Math.max(0, n || 0) / 60)}:${String(Math.max(0, n || 0) % 60).padStart(2, '0')}`;
+
+async function pdfText(file) {
+  const doc = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
+  const pages = [];
+  for (let n = 1; n <= doc.numPages; n++) {
+    const page = await doc.getPage(n), content = await page.getTextContent(), rows = [];
+    for (const item of content.items) {
+      if (!item.str?.trim()) continue;
+      const y = Math.round(item.transform[5]);
+      let row = rows.find(x => Math.abs(x.y - y) < 3);
+      if (!row) rows.push(row = { y, s: '' });
+      row.s += (row.s ? ' ' : '') + item.str.trim();
+    }
+    pages.push(rows.sort((a,b) => b.y-a.y).map(x => x.s).join('\n'));
+  }
+  return pages.join('\n');
+}
+function parseQuestions(text) {
+  const lines = text.replace(/\r/g,'').split('\n').map(x=>x.trim()).filter(Boolean), starts=[];
+  lines.forEach((line,i) => { const m=line.match(/^(?:Q\s*)?(\d{1,3})\s*[.)]\s*(.*)$/i); if(m && +m[1]>=1 && +m[1]<=200) starts.push({n:+m[1],i,first:m[2]}); });
+  return starts.map((st,k) => {
+    const chunk=[st.first,...lines.slice(st.i+1,starts[k+1]?.i ?? lines.length)].join(' ').replace(/\s+/g,' ').trim();
+    const re=/(?:^|\s)([A-D])\s*[.)]\s*/g, hits=[]; let m;
+    while((m=re.exec(chunk))!==null) hits.push({start:m.index,at:m.index+m[0].length});
+    const options=['','','','']; let stem=chunk;
+    if(hits.length>=4){ stem=chunk.slice(0,hits[0].start).trim(); for(let j=0;j<4;j++) options[j]=chunk.slice(hits[j].at,hits[j+1]?.start ?? chunk.length).trim(); }
+    return {number:String(st.n),text:stem,options};
+  });
+}
+function parseKey(text) {
+  const key={};
+  for(const line of text.split(/\r?\n/)){
+    const m=line.match(/\bQ\s*(\d{1,3})\s*[.:\-]?\s*(?:Correct\s+answer\s*:\s*)?([A-D])\b/i)||line.match(/^\s*(\d{1,3})\s*[.)\-:]\s*([A-D])\b/i);
+    if(m) key[String(+m[1])]=LETTERS.indexOf(m[2].toUpperCase());
+  }
+  return key;
+}
+function validate(qs,key) {
+  const seen=new Set(), issues=[];
+  qs.forEach(q=>{
+    if(seen.has(q.number)) issues.push(`Duplicate question number ${q.number}`);
+    seen.add(q.number);
+    if(q.text.length<5) issues.push(`Q${q.number}: question text looks incomplete`);
+    if(q.options.some(x=>!x)) issues.push(`Q${q.number}: one or more options could not be extracted`);
+    if(!Number.isInteger(key[q.number])||key[q.number]<0||key[q.number]>3) issues.push(`Q${q.number}: answer missing from answer key`);
+  });
+  Object.keys(key).forEach(n=>{if(!seen.has(n)) issues.push(`Answer key has Q${n}, but paper does not`);});
+  return issues;
+}
+function Header(){return <header><Link to="/" className="brand">GPSTR <b>EXAM PORTAL</b></Link><Link to="/admin">Admin</Link></header>;}
+function Home(){return <><Header/><main className="hero"><p className="eyebrow">DIGITAL EXAMINATION PLATFORM</p><h1>Practice like it’s<br/><em>exam day.</em></h1><p>Secure online examinations with PDF import, validation and timed candidate attempts.</p><Link className="btn" to="/admin">Open administrator dashboard →</Link></main></>;}
+
+function Admin(){
+  const [session,setSession]=useState(null),[email,setEmail]=useState(''),[password,setPassword]=useState('');
+  const [title,setTitle]=useState('GPSTR Paper 2 Mock'),[minutes,setMinutes]=useState(120),[marks,setMarks]=useState(1),[negative,setNegative]=useState(0);
+  const [paper,setPaper]=useState(null),[keyFile,setKeyFile]=useState(null),[qs,setQs]=useState([]),[key,setKey]=useState({}),[issues,setIssues]=useState([]);
+  const [status,setStatus]=useState('Sign in to administer examinations.'),[busy,setBusy]=useState(false),[published,setPublished]=useState(null),[exams,setExams]=useState([]),[results,setResults]=useState([]),[selected,setSelected]=useState('');
+  useEffect(()=>{if(!supabase)return;supabase.auth.getSession().then(({data})=>setSession(data.session));const {data}=supabase.auth.onAuthStateChange((_e,s)=>setSession(s));return()=>data.subscription.unsubscribe();},[]);
+  const loadExams=useCallback(async()=>{if(!session)return;const {data,error}=await supabase.rpc('admin_list_exams');if(error){setStatus('Could not load exams: '+error.message);return;}setExams(Array.isArray(data)?data:[]);},[session]);
+  useEffect(()=>{if(session)loadExams();},[session,loadExams]);
+  async function signIn(e){e.preventDefault();setBusy(true);const {data,error}=await supabase.auth.signInWithPassword({email,password});setBusy(false);if(error){setStatus('Sign-in failed: '+error.message);return;}setSession(data.session);setStatus('Signed in.');}
+  async function readPdfs(){
+    if(!paper||!keyFile){setStatus('Select both PDF files.');return;}
+    setBusy(true);setStatus('Reading PDFs…');
+    try{
+      const [pt,kt]=await Promise.all([pdfText(paper),pdfText(keyFile)]);
+      if(pt.trim().length<100)throw Error('Question paper appears scanned or has no selectable text. OCR is required.');
+      if(kt.trim().length<10)throw Error('Answer key appears scanned or has no selectable text.');
+      const q=parseQuestions(pt),k=parseKey(kt),problems=validate(q,k);
+      setQs(q);setKey(k);setIssues(problems);setStatus(`Read ${q.length} question blocks and ${Object.keys(k).length} answer entries. Review the flagged items.`);
+    }catch(e){setStatus('Import error: '+e.message);}finally{setBusy(false);}
+  }
+  async function publish(){
+    if(!qs.length||issues.length){setStatus('Resolve all validation issues before publishing.');return;}
+    const code=String(Math.floor(100000+Math.random()*900000));
+    const publicQs=qs.map(({number,text,options})=>({number,text,options}));
+    setBusy(true);setStatus('Publishing to Supabase…');
+    const {data,error}=await supabase.rpc('publish_exam',{p_title:title.trim(),p_questions:publicQs,p_answer_key:key,p_access_code:code,p_duration_seconds:Number(minutes)*60,p_marks_per_question:Number(marks),p_negative_marks:Number(negative)});
+    setBusy(false);
+    if(error){setStatus('Publish failed: '+error.message);return;}
+    setPublished({id:data,code});setStatus('Published. Share the candidate link and access code securely.');loadExams();
+  }
+  async function showResults(id){setSelected(id);const {data,error}=await supabase.rpc('admin_exam_results',{p_exam_id:id});if(error){setStatus('Results error: '+error.message);return;}setResults(Array.isArray(data)?data:[]);}
+  async function signOut(){await supabase.auth.signOut();setSession(null);setExams([]);setResults([]);}
+  if(!supabase)return <><Header/><main className="page panel"><h1>Supabase configuration missing</h1><p>Check VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Vercel.</p></main></>;
+  if(!session)return <><Header/><main className="page panel"><h1>Administrator sign in</h1><form onSubmit={signIn}><label>Email<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} required/></label><button className="btn" disabled={busy}>Sign in</button></form><p>{status}</p></main></>;
+  return <><Header/><main className="page"><div className="top"><h1>Administrator dashboard</h1><button onClick={signOut}>Sign out</button></div><p>{session.user.email}</p><p>{status}</p>
+    <section className="panel"><h2>Import examination</h2>
+      <label>Exam title<input value={title} onChange={e=>setTitle(e.target.value)}/></label>
+      <label>Duration in minutes<input type="number" min="1" value={minutes} onChange={e=>setMinutes(e.target.value)}/></label>
+      <label>Marks per question<input type="number" min="0" step="0.25" value={marks} onChange={e=>setMarks(e.target.value)}/></label>
+      <label>Negative marks per wrong answer<input type="number" min="0" step="0.25" value={negative} onChange={e=>setNegative(e.target.value)}/></label>
+      <label>Question paper PDF<input type="file" accept="application/pdf" onChange={e=>setPaper(e.target.files?.[0]||null)}/>{paper?.name}</label>
+      <label>Answer key PDF<input type="file" accept="application/pdf" onChange={e=>setKeyFile(e.target.files?.[0]||null)}/>{keyFile?.name}</label>
+      <button className="btn" onClick={readPdfs} disabled={busy}>Read both PDFs and validate</button>
+    </section>
+    {qs.length>0&&<><section className="panel"><h2>Import summary</h2><div className="stats"><b>{qs.length}<small>Question blocks</small></b><b>{Object.keys(key).length}<small>Answer entries</small></b><b>{issues.length}<small>Issues to review</small></b></div></section>
+      <section className="panel"><h2>Validation report</h2>{issues.length?issues.map((x,i)=><p className="issue" key={i}>⚠ {x}</p>):<p className="good">Automated checks passed. Verify every question against the original PDFs before publishing.</p>}</section>
+      <section className="panel"><h2>Question preview</h2>{qs.map(q=><article className="q" key={q.number}><b>Q{q.number}</b><p>{q.text}</p>{q.options.map((o,i)=><p key={i}>{LETTERS[i]}. {o||<i>Option not detected</i>}</p>)}<p><b>Answer key:</b> {LETTERS[key[q.number]]||'Missing'}</p></article>)}</section>
+      <section className="panel"><button className="btn" disabled={busy||issues.length>0} onClick={publish}>Publish examination</button>{published&&<p>Candidate link: {location.origin}/exam/{published.id}<br/>Access code: <b>{published.code}</b></p>}</section></>}
+    <section className="panel"><div className="top"><h2>Published examinations</h2><button onClick={loadExams}>Refresh</button></div>{exams.length===0?<p>No examinations found.</p>:exams.map(x=><article className="q" key={x.id}><b>{x.title}</b><p>{x.published?'Published':'Unpublished'} · Attempts: {x.attempts??0}</p><button onClick={()=>showResults(x.id)}>View results</button></article>)}</section>
+    {selected&&<section className="panel"><h2>Candidate results</h2>{results.length===0?<p>No submitted attempts yet.</p>:<div style={{overflowX:'auto'}}><table><thead><tr><th>Candidate</th><th>Correct</th><th>Incorrect</th><th>Unanswered</th><th>Score</th><th>Time (sec)</th></tr></thead><tbody>{results.map((r,i)=><tr key={i}><td>{r.candidate_name}</td><td>{r.correct}</td><td>{r.incorrect}</td><td>{r.unanswered}</td><td>{r.score}</td><td>{r.time_taken_seconds}</td></tr>)}</tbody></table></div>}</section>}
+  </main></>;
+}
+
+function Candidate(){
+  const {slug}=useParams(),[name,setName]=useState(''),[code,setCode]=useState(''),[attempt,setAttempt]=useState(null),[answers,setAnswers]=useState({}),[idx,setIdx]=useState(0),[left,setLeft]=useState(0),[result,setResult]=useState(null),[status,setStatus]=useState('Enter your name and access code.'),[busy,setBusy]=useState(false);
+  const storageKey='gpstr_attempt_'+slug;
+  useEffect(()=>{try{const saved=sessionStorage.getItem(storageKey);if(saved){const a=JSON.parse(saved);if(a.attempt_id&&a.candidate_token){setAttempt(a);setLeft(Math.max(0,Math.floor((new Date(a.expires_at).getTime()-Date.now())/1000)));}}}catch{}},[storageKey]);
+  async function start(e){
+    e.preventDefault();setBusy(true);
+    const {data,error}=await supabase.rpc('start_exam',{p_exam_id:slug,p_candidate_name:name.trim(),p_access_code:code.trim()});
+    setBusy(false);if(error){setStatus('Unable to start: '+error.message);return;}
+    const a={attempt_id:data.attempt_id,candidate_token:data.candidate_token,title:data.title,questions:data.questions,duration_seconds:data.duration_seconds,expires_at:new Date(Date.now()+Number(data.duration_seconds)*1000).toISOString()};
+    sessionStorage.setItem(storageKey,JSON.stringify(a));setAttempt(a);setLeft(Number(data.duration_seconds));setStatus('Exam started. Answers are saved to the server when selected.');
+  }
+  const submit=useCallback(async()=>{
+    if(!attempt||result||busy)return;
+    setBusy(true);setStatus('Submitting examination…');
+    const {data,error}=await supabase.rpc('submit_exam',{p_attempt_id:attempt.attempt_id,p_candidate_token:attempt.candidate_token});
+    setBusy(false);
+    if(error){setStatus('Submission failed: '+error.message+'. Keep this page open and retry.');return;}
+    setResult(data);sessionStorage.removeItem(storageKey);setStatus('Examination submitted.');
+  },[attempt,result,busy,storageKey]);
+  useEffect(()=>{
+    if(!attempt||result)return;
+    const timer=setInterval(()=>setLeft(s=>Math.max(0,s-1)),1000);
+    return()=>clearInterval(timer);
+  },[attempt,result]);
+  useEffect(()=>{if(attempt&&!result&&left===0)submit();},[attempt,result,left,submit]);
+  async function choose(option){
+    if(busy||result)return;
+    const q=attempt.questions[idx],n=String(q.number);
+    setAnswers(old=>({...old,[n]:option}));
+    const {error}=await supabase.rpc('save_exam_answer',{p_attempt_id:attempt.attempt_id,p_candidate_token:attempt.candidate_token,p_question_number:n,p_selected_option:option});
+    if(error)setStatus('Answer could not be saved: '+error.message+'. Select it again to retry.');
+  }
+  if(!supabase)return <main className="page panel">Exam service is not configured.</main>;
+  if(!attempt&&!result)return <><Header/><main className="page panel"><h1>Candidate examination</h1><form onSubmit={start}><label>Candidate name<input value={name} onChange={e=>setName(e.target.value)} required minLength="2"/></label><label>Access code<input value={code} onChange={e=>setCode(e.target.value)} required/></label><button className="btn" disabled={busy}>{busy?'Starting…':'Start examination'}</button></form><p>{status}</p></main></>;
+  if(result)return <><Header/><main className="page panel"><h1>Examination submitted</h1><div className="stats"><b>{result.correct}<small>Correct</small></b><b>{result.incorrect}<small>Incorrect</small></b><b>{result.unanswered}<small>Unanswered</small></b><b>{result.score}<small>Score</small></b></div><p>Attempted: {result.attempted??(result.correct+result.incorrect)} · Time taken: {fmt(result.time_taken_seconds)}</p><section className="panel"><h2>Review incorrect and unanswered questions</h2>{(result.review_questions||[]).length===0?<p>Excellent! You answered every question correctly.</p>:(result.review_questions||[]).map((item,i)=><article className="q" key={item.number||i}><b>Question {item.number}</b><p>{item.text}</p>{(item.options||[]).map((option,j)=><p key={j}>{LETTERS[j]}. {option}</p>)}<p><b>Status:</b> {item.status==='unanswered'?'Not attempted':'Incorrect'}</p><p><b>Your answer:</b> {Number.isInteger(item.selected_option)?LETTERS[item.selected_option]:'Not attempted'}</p><p><b>Correct answer:</b> <span className="good">{LETTERS[item.correct_option]||'Unknown'}</span></p></article>)}</section></main></>;
+  if(!attempt.questions?.length)return <main className="page panel">No questions were returned. {status}</main>;
+  const q=attempt.questions[idx],attempted=Object.keys(answers).length;
+  return <main className="page panel"><div className="top"><b>{attempt.title}</b><b>Time left: {fmt(left)}</b></div><p>Question {idx+1} of {attempt.questions.length}</p><h2>{q.text}</h2>
+    {q.options.map((o,i)=><button key={i} className={'answer '+(answers[String(q.number)]===i?'selected':'')} onClick={()=>choose(i)} disabled={busy}>{LETTERS[i]}. {o}</button>)}
+    <div className="top"><button disabled={idx===0} onClick={()=>setIdx(x=>Math.max(0,x-1))}>Previous</button><button disabled={idx===attempt.questions.length-1} onClick={()=>setIdx(x=>Math.min(attempt.questions.length-1,x+1))}>Next</button><button className="btn" disabled={busy} onClick={submit}>Submit exam</button></div>
+    <section className="progress-summary"><b>Exam Progress</b><div className="progress-counts"><span className="attempted-count">{attempted} Attempted</span><span className="unattempted-count">{attempt.questions.length-attempted} Not attempted</span></div></section><p>{status}</p>
+  </main>;
+}
+function App(){return <Routes><Route path="/" element={<Home/>}/><Route path="/admin" element={<Admin/>}/><Route path="/exam/:slug" element={<Candidate/>}/></Routes>;}
+createRoot(document.getElementById('root')).render(<BrowserRouter><App/></BrowserRouter>);

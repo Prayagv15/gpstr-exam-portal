@@ -1,21 +1,19 @@
-GPSTR incorrect-answer review update
+GPSTR post-submission review: incorrect + unanswered questions
 
-WHAT THIS ADDS
-- After the candidate submits, the result page displays only incorrectly answered questions.
-- Each displayed question includes all options, the candidate's selected option, and the correct option.
-- Correct and unanswered questions are not listed in the review.
-- The server stores the review payload on the attempt and returns it only from submit_exam after the attempt is submitted.
+This update displays only incorrect and unanswered questions after submission.
+Each reviewed question shows all options, status, candidate response (or Not attempted),
+and the correct option. Correctly answered questions are not shown.
 
-FILES
-- src/main.jsx: updated candidate result screen.
-- supabase/003_incorrect_answer_review.sql: database migration.
-
-INSTALL ORDER
-1. In Supabase SQL Editor, run the complete contents of supabase/003_incorrect_answer_review.sql.
-2. In GitHub, replace src/main.jsx with the included file and commit to main.
+INSTALL IN ORDER
+1. Supabase SQL Editor: run the complete file
+   supabase/004_review_incorrect_and_unanswered.sql
+2. GitHub: replace src/main.jsx with this ZIP's src/main.jsx and commit to main.
 3. Wait for Vercel deployment to finish.
-4. Create a NEW test exam and candidate attempt. Previously submitted attempts will have an empty incorrect_questions array because the review was not stored before this migration.
+4. Create a NEW exam attempt to test. Old submissions do not contain this review payload.
 
 IMPORTANT
-- This package is prepared from the function definition shared in this conversation; it has not been executed against your live database or tested in a live build.
-- Run on a test exam first. Do not use for a high-stakes exam until tested.
+- This migration adds a new review_questions column and replaces submit_exam.
+- Correct answers are returned only by submit_exam after the candidate submits.
+- This package is prepared from the schema/function definitions shared in this conversation.
+  It has not been run against your live database or tested in a live build.
+- Test with a non-sensitive mock examination before real use.

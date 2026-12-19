@@ -1,12 +1,14 @@
-GPSTR Kannada PDF OCR fix
+GPSTR Kannada PDF import fix
 
-Upload these two files to the repository:
-1. src/main.jsx  -> replace the existing src/main.jsx
-2. package.json  -> replace the existing package.json
+This patch addresses Kannada PDFs whose text layer looks partly readable but whose
+option labels are damaged. The current src/main.jsx keeps PDF text extraction unless
+it detects a severe mapping error. Replace its existing async function pdfText(file)
+with the function in pdfText-replacement.txt.
 
-Then commit both changes. Vercel will install tesseract.js during the build.
-The import process first uses PDF.js. If it detects signs of broken Kannada
-font mapping, it renders pages and runs Kannada + English OCR. OCR requires
-an internet connection on the admin device the first time it downloads the
-Kannada language data. Always inspect the question preview before publishing;
-OCR can make mistakes, especially with small or low-quality scans.
+Important:
+- This is a targeted source patch, not a complete replacement main.jsx.
+- It uses the existing tesseract.js dependency and existing createOcrWorker import.
+- Kannada-containing pages are OCR-checked at 3x scale; other pages retain PDF.js text.
+- After applying, commit to main and wait for a successful Vercel Production deployment.
+- Test Q4 and Q8 in the uploaded Mini Test 2 PDFs. Do not publish if any option remains
+  as "Option not detected"; verify all OCR text against the source PDF.

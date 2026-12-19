@@ -1,21 +1,11 @@
-# GPSTR Exam Portal
+# GPSTR Exam Portal — importer update
 
-A responsive React/Vite starter for a reusable exam portal. Includes an admin upload/configuration screen, candidate link flow, iPad-friendly timed exam UI, question palette, answer review, and scoring.
+This update adds selectable-text PDF extraction for question papers and answer keys, matches answers by printed question number, and reports structural issues (missing questions/options/answers, duplicate question numbers, and unmatched answer-key entries). It deliberately does not guess missing data.
 
-## Run locally
-
-1. Install Node.js 20 or later.
-2. In this folder run `npm install`.
-3. Copy `.env.example` to `.env` and add your Supabase project URL and anon key.
-4. Run the SQL in `supabase.sql` in the Supabase SQL Editor.
-5. Run `npm run dev`.
-
-Without Supabase configured, the app runs in local demo mode. Exams created in local demo mode are stored only in that browser and cannot be shared to another device.
+## Important limitations
+- Scanned/image-only PDFs need OCR; this build detects low/no text and stops with a clear message.
+- Complex equations, columns, Kannada fonts, superscripts and multi-line options may need manual verification against the source PDF.
+- This remains a browser-local demonstration: published links do not work across devices. Do not use for real exams. A production release needs authenticated admin access, private answer keys, server-side code verification/scoring, candidate persistence, and secure Supabase policies/Edge Functions.
 
 ## Deploy
-
-Push this folder to a private GitHub repository, import it into Vercel, set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` as environment variables, then deploy. Use the deployed domain for candidate links.
-
-## Important before real sharing
-
-This is a functional starter/prototype, not yet production-secure. It currently stores the answer key in the exam question JSON and the candidate browser can inspect it. Before using it for an actual assessment, implement server-side access-code verification, separate private answer keys from public question data, authenticated admin-only publishing, candidate response persistence, and server-side scoring. Also verify every extracted question manually. Selectable-text PDFs can be extracted for review; scanned PDFs need OCR/manual transcription. Uploaded PDF source files are not yet persisted to Supabase Storage in this starter.
+Replace the repository files with these files, preserving `src/`, then commit. Vercel will rebuild from `main`.

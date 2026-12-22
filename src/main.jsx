@@ -6,6 +6,7 @@ import { createWorker as createOcrWorker } from 'tesseract.js';
 import worker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { supabase } from './supabase';
 import './style.css';
+import QuestionRenderer from './QuestionRenderer';
 
 pdfjs.GlobalWorkerOptions.workerSrc = worker;
 const LETTERS = ['A', 'B', 'C', 'D'];

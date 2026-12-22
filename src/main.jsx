@@ -354,7 +354,7 @@ function QuestionRenderer({ question, selectedOption, onSelect, disabled = false
     {options.map((option,i)=><button type="button" key={i}
       className={'answer candidate-option ' + (selectedOption === i ? 'selected' : '')}
       onClick={()=>onSelect?.(i)} disabled={disabled}>
-      {LETTERS[i] || `${i+1}.`} {option}
+      {`${LETTERS[i] || i+1}.`} {option}
     </button>)}
   </div>;
 }
